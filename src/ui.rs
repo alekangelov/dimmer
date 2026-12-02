@@ -94,6 +94,7 @@ struct UiActions {
     set_dim: Option<(String, f32)>,
     toggle_pause: bool,
     toggle_link: bool,
+    toggle_system_dark: bool,
     reset_all: bool,
     toggle_startup: bool,
     hide_flyout: bool,
@@ -102,13 +103,23 @@ struct UiActions {
 
 impl eframe::App for DimmerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (monitors, paused, link_monitors, start_with_windows, theme, hotkey_ok, should_exit) = {
+        let (
+            monitors,
+            paused,
+            link_monitors,
+            start_with_windows,
+            system_dark_mode,
+            theme,
+            hotkey_ok,
+            should_exit,
+        ) = {
             let st = self.state.lock().unwrap();
             (
                 st.monitors.clone(),
                 st.paused,
                 st.link_monitors,
                 st.start_with_windows,
+                st.system_dark_mode,
                 st.theme,
                 st.hotkey_registered,
                 st.should_exit,
@@ -131,6 +142,9 @@ impl eframe::App for DimmerApp {
         }
 
         if platform::take_pending_show_flyout() {
+            if let Ok(mut st) = self.state.lock() {
+                st.system_dark_mode = platform::is_system_dark_mode();
+            }
             platform::position_and_focus_flyout(target_w, target_h);
         }
 
@@ -174,6 +188,7 @@ impl eframe::App for DimmerApp {
                 paused,
                 link_monitors,
                 start_with_windows,
+                system_dark_mode,
                 hotkey_ok,
                 &self.startup_error,
                 &mut actions,
@@ -185,6 +200,7 @@ impl eframe::App for DimmerApp {
                 paused,
                 link_monitors,
                 start_with_windows,
+                system_dark_mode,
                 hotkey_ok,
                 &self.startup_error,
                 &mut actions,
@@ -196,6 +212,7 @@ impl eframe::App for DimmerApp {
                 paused,
                 link_monitors,
                 start_with_windows,
+                system_dark_mode,
                 hotkey_ok,
                 &self.startup_error,
                 &mut actions,
@@ -207,6 +224,7 @@ impl eframe::App for DimmerApp {
                 paused,
                 link_monitors,
                 start_with_windows,
+                system_dark_mode,
                 hotkey_ok,
                 &self.startup_error,
                 &mut actions,
@@ -246,6 +264,19 @@ impl eframe::App for DimmerApp {
             if let Ok(mut st) = self.state.lock() {
                 st.link_monitors = !st.link_monitors;
                 actions.changed = true;
+            }
+        }
+
+        if actions.toggle_system_dark {
+            let next_dark = !system_dark_mode;
+            match platform::set_system_dark_mode(next_dark) {
+                Ok(()) => {
+                    self.startup_error = None;
+                    if let Ok(mut st) = self.state.lock() {
+                        st.system_dark_mode = next_dark;
+                    }
+                }
+                Err(e) => self.startup_error = Some(e),
             }
         }
 
@@ -354,6 +385,7 @@ fn render_control_center(
     paused: bool,
     linked: bool,
     startup: bool,
+    system_dark: bool,
     hotkey_ok: bool,
     startup_error: &Option<String>,
     actions: &mut UiActions,
@@ -498,18 +530,13 @@ fn render_control_center(
                     }
                 });
 
-            let half_w = (ui.available_width() - 8.0) * 0.5;
+            let third_w = (ui.available_width() - 16.0) / 3.0;
             ui.horizontal(|ui| {
-                let pause_lbl = if paused {
-                    if hotkey_ok {
-                        "Resume (Ctrl+Alt+D)"
-                    } else {
-                        "Resume"
-                    }
-                } else if hotkey_ok {
-                    "Pause (Ctrl+Alt+D)"
+                let pause_lbl = if paused { "Resume" } else { "Pause" };
+                let pause_tip = if hotkey_ok {
+                    "Toggle dimming (Ctrl+Alt+D)"
                 } else {
-                    "Pause"
+                    "Toggle dimming"
                 };
                 if ui
                     .add(
@@ -521,14 +548,15 @@ fn render_control_center(
                         )
                         .fill(if paused { blue } else { card })
                         .corner_radius(CornerRadius::same(11))
-                        .min_size(Vec2::new(half_w, 38.0)),
+                        .min_size(Vec2::new(third_w, 38.0)),
                     )
+                    .on_hover_text(pause_tip)
                     .clicked()
                 {
                     actions.toggle_pause = true;
                 }
 
-                let link_lbl = if linked { "Linked" } else { "Link Monitors" };
+                let link_lbl = if linked { "Linked" } else { "Link" };
                 if ui
                     .add(
                         egui::Button::new(
@@ -539,11 +567,40 @@ fn render_control_center(
                         )
                         .fill(if linked { blue } else { card })
                         .corner_radius(CornerRadius::same(11))
-                        .min_size(Vec2::new(half_w, 38.0)),
+                        .min_size(Vec2::new(third_w, 38.0)),
                     )
+                    .on_hover_text("Sync all monitor sliders together")
                     .clicked()
                 {
                     actions.toggle_link = true;
+                }
+
+                let mode_lbl = if system_dark { "Dark Mode" } else { "Light Mode" };
+                let mode_fill = if system_dark {
+                    card
+                } else {
+                    Color32::from_rgb(245, 245, 247)
+                };
+                let mode_fg = if system_dark {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(24, 24, 28)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(mode_lbl).size(11.5).strong().color(mode_fg))
+                            .fill(mode_fill)
+                            .corner_radius(CornerRadius::same(11))
+                            .min_size(Vec2::new(third_w, 38.0)),
+                    )
+                    .on_hover_text(if system_dark {
+                        "Switch OS to Light Mode"
+                    } else {
+                        "Switch OS to Dark Mode"
+                    })
+                    .clicked()
+                {
+                    actions.toggle_system_dark = true;
                 }
             });
 
@@ -630,6 +687,7 @@ fn render_fluent(
     paused: bool,
     linked: bool,
     startup: bool,
+    system_dark: bool,
     hotkey_ok: bool,
     startup_error: &Option<String>,
     actions: &mut UiActions,
@@ -791,7 +849,7 @@ fn render_fluent(
                     }
                 });
 
-            let half_w = (ui.available_width() - 8.0) * 0.5;
+            let third_w = (ui.available_width() - 16.0) / 3.0;
             ui.horizontal(|ui| {
                 let p_bg = if paused { accent } else { card };
                 let p_fg = if paused {
@@ -808,11 +866,11 @@ fn render_fluent(
                 };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(p_text).size(11.5).color(p_fg))
+                        egui::Button::new(RichText::new(p_text).size(11.0).color(p_fg))
                             .fill(p_bg)
                             .stroke(Stroke::new(1.0_f32, if paused { accent } else { border }))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(half_w, 44.0)),
+                            .min_size(Vec2::new(third_w, 44.0)),
                     )
                     .clicked()
                 {
@@ -826,21 +884,49 @@ fn render_fluent(
                     text
                 };
                 let l_text = if linked {
-                    "Link Monitors\nSynced"
+                    "Link\nSynced"
                 } else {
-                    "Link Monitors\nIndependent"
+                    "Link\nSeparate"
                 };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(l_text).size(11.5).color(l_fg))
+                        egui::Button::new(RichText::new(l_text).size(11.0).color(l_fg))
                             .fill(l_bg)
                             .stroke(Stroke::new(1.0_f32, if linked { accent } else { border }))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(half_w, 44.0)),
+                            .min_size(Vec2::new(third_w, 44.0)),
                     )
                     .clicked()
                 {
                     actions.toggle_link = true;
+                }
+
+                let m_bg = if system_dark { card } else { accent };
+                let m_fg = if system_dark {
+                    text
+                } else {
+                    Color32::from_rgb(17, 17, 17)
+                };
+                let m_text = if system_dark {
+                    "OS Theme\nDark"
+                } else {
+                    "OS Theme\nLight"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(m_text).size(11.0).color(m_fg))
+                            .fill(m_bg)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if system_dark { border } else { accent },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(third_w, 44.0)),
+                    )
+                    .on_hover_text("Toggle Windows Light / Dark mode")
+                    .clicked()
+                {
+                    actions.toggle_system_dark = true;
                 }
             });
 
@@ -918,6 +1004,7 @@ fn render_gnome_adwaita(
     paused: bool,
     linked: bool,
     startup: bool,
+    system_dark: bool,
     _hotkey_ok: bool,
     startup_error: &Option<String>,
     actions: &mut UiActions,
@@ -1056,20 +1143,21 @@ fn render_gnome_adwaita(
             ui.add_space(10.0);
 
             // Adwaita full-pill buttons
-            let half_w = (ui.available_width() - 10.0) * 0.5;
+            let third_w = (ui.available_width() - 16.0) / 3.0;
             ui.horizontal(|ui| {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(if paused { "Resume" } else { "Pause · Ctrl+Alt+D" })
+                            RichText::new(if paused { "Resume" } else { "Pause" })
                                 .size(11.5)
                                 .strong()
                                 .color(Color32::WHITE),
                         )
                         .fill(if paused { adw_blue } else { card })
                         .corner_radius(CornerRadius::same(20))
-                        .min_size(Vec2::new(half_w, 38.0)),
+                        .min_size(Vec2::new(third_w, 38.0)),
                     )
+                    .on_hover_text("Toggle dimming (Ctrl+Alt+D)")
                     .clicked()
                 {
                     actions.toggle_pause = true;
@@ -1078,18 +1166,44 @@ fn render_gnome_adwaita(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(if linked { "Linked" } else { "Link Monitors" })
+                            RichText::new(if linked { "Linked" } else { "Link" })
                                 .size(11.5)
                                 .strong()
                                 .color(Color32::WHITE),
                         )
                         .fill(if linked { adw_blue } else { card })
                         .corner_radius(CornerRadius::same(20))
-                        .min_size(Vec2::new(half_w, 38.0)),
+                        .min_size(Vec2::new(third_w, 38.0)),
                     )
                     .clicked()
                 {
                     actions.toggle_link = true;
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if system_dark { "Dark" } else { "Light" })
+                                .size(11.5)
+                                .strong()
+                                .color(if system_dark {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(24, 24, 24)
+                                }),
+                        )
+                        .fill(if system_dark {
+                            card
+                        } else {
+                            Color32::from_rgb(242, 242, 242)
+                        })
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(third_w, 38.0)),
+                    )
+                    .on_hover_text("Toggle OS Light / Dark mode")
+                    .clicked()
+                {
+                    actions.toggle_system_dark = true;
                 }
             });
 
@@ -1178,6 +1292,7 @@ fn render_hyprland_mocha(
     paused: bool,
     linked: bool,
     startup: bool,
+    system_dark: bool,
     _hotkey_ok: bool,
     startup_error: &Option<String>,
     actions: &mut UiActions,
@@ -1340,11 +1455,13 @@ fn render_hyprland_mocha(
 
             // Monospace Action Chips
             let avail = ui.available_width();
+            let chip_w = (avail - 18.0) / 4.0;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(if paused { "RESUME" } else { "PAUSE · ^⌥D" })
+                            RichText::new(if paused { "RESUME" } else { "PAUSE" })
                                 .family(FontFamily::Monospace)
                                 .size(10.5)
                                 .strong()
@@ -1352,8 +1469,9 @@ fn render_hyprland_mocha(
                         )
                         .fill(if paused { mauve } else { surface0 })
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(avail * 0.46, 30.0)),
+                        .min_size(Vec2::new(chip_w, 30.0)),
                     )
+                    .on_hover_text("Toggle dimming (Ctrl+Alt+D)")
                     .clicked()
                 {
                     actions.toggle_pause = true;
@@ -1370,11 +1488,30 @@ fn render_hyprland_mocha(
                         )
                         .fill(if linked { blue } else { surface0 })
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(avail * 0.25, 30.0)),
+                        .min_size(Vec2::new(chip_w, 30.0)),
                     )
                     .clicked()
                 {
                     actions.toggle_link = true;
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if system_dark { "DARK" } else { "LIGHT" })
+                                .family(FontFamily::Monospace)
+                                .size(10.5)
+                                .strong()
+                                .color(if system_dark { text } else { crust }),
+                        )
+                        .fill(if system_dark { surface0 } else { text })
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(chip_w, 30.0)),
+                    )
+                    .on_hover_text("Toggle OS Light / Dark mode")
+                    .clicked()
+                {
+                    actions.toggle_system_dark = true;
                 }
 
                 if ui
@@ -1388,7 +1525,7 @@ fn render_hyprland_mocha(
                         )
                         .fill(surface0)
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(avail * 0.25, 30.0)),
+                        .min_size(Vec2::new(chip_w, 30.0)),
                     )
                     .clicked()
                 {

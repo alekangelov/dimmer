@@ -74,6 +74,8 @@ pub struct AppState {
     pub paused: bool,
     /// Launch automatically on OS sign-in
     pub start_with_windows: bool,
+    /// Current OS system Dark Mode state
+    pub system_dark_mode: bool,
     /// Active UI theme
     pub theme: Theme,
     /// Whether the global hotkey (Ctrl+Alt+D) was registered successfully
@@ -88,6 +90,7 @@ impl AppState {
         link_monitors: bool,
         paused: bool,
         start_with_windows: bool,
+        system_dark_mode: bool,
         theme: Theme,
     ) -> Self {
         Self {
@@ -96,6 +99,7 @@ impl AppState {
             link_monitors,
             paused,
             start_with_windows,
+            system_dark_mode,
             theme,
             hotkey_registered: false,
             should_exit: false,

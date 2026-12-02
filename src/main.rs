@@ -18,12 +18,14 @@ fn main() -> eframe::Result<()> {
 
     let saved = config::load_config();
     let start_with_windows = platform::is_startup_enabled();
+    let system_dark_mode = platform::is_system_dark_mode();
     let initial_theme = saved.theme;
     let shared_state = Arc::new(Mutex::new(AppState::new(
         saved.dimness,
         saved.link_monitors,
         saved.paused,
         start_with_windows,
+        system_dark_mode,
         initial_theme,
     )));
     let egui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));

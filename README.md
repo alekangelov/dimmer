@@ -36,6 +36,7 @@ Switch themes anytime via **right-click tray icon → `Theme ▸`** or press **`
 - **Click-through overlays** (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) — never steals focus or blocks clicks.
 - **Hard 90% safety cap** so you can never accidentally black out your screens.
 - **Instant Pause / Resume (`Ctrl+Alt+D`)** global hotkey without losing your per-monitor slider values.
+- **OS Light / Dark Mode quick toggle** right inside the flyout and tray menu (instant Windows Registry + `WM_SETTINGCHANGE` broadcast, macOS AppleScript, Linux `gsettings`).
 - **Link Monitors** toggle to move all displays together.
 - **Persistent settings** saved automatically per OS (`%APPDATA%\Dimmer\config.json`, `~/Library/Application Support/Dimmer/config.json`, `~/.config/dimmer/config.json`).
 - **Start with OS** toggle (Windows Registry `Run`, macOS `LaunchAgents`, Linux XDG `autostart`).

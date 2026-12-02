@@ -60,6 +60,30 @@ pub fn startup_label() -> &'static str {
     "Start at Login"
 }
 
+pub fn is_system_dark_mode() -> bool {
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("Dark"))
+        .unwrap_or(false)
+}
+
+pub fn set_system_dark_mode(dark: bool) -> Result<(), String> {
+    let script = format!(
+        "tell application \"System Events\" to tell appearance preferences to set dark mode to {}",
+        if dark { "true" } else { "false" }
+    );
+    let status = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Failed to switch macOS appearance".to_string())
+    }
+}
+
 fn launch_agent_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(

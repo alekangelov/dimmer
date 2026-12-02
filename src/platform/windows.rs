@@ -24,7 +24,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -39,12 +39,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetMessageW, GetWindowRect, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HICON, HWND_TOPMOST, ICONINFO,
-    LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
+    SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    ShowWindowAsync, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HICON,
+    HWND_BROADCAST, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -66,12 +67,14 @@ const MENU_TOGGLE_FLYOUT: usize = 1001;
 const MENU_TOGGLE_PAUSE: usize = 1002;
 const MENU_RESET_ALL: usize = 1003;
 const MENU_QUIT: usize = 1004;
+const MENU_TOGGLE_DARK_MODE: usize = 1005;
 const MENU_THEME_BASE: usize = 1100;
 
 const TRAY_UID: u32 = 1;
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "Dimmer";
+const PERSONALIZE_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
 static BACKEND_HWND: AtomicUsize = AtomicUsize::new(0);
 static FLYOUT_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -96,6 +99,90 @@ fn from_wide(buf: &[u16]) -> String {
 
 pub fn startup_label() -> &'static str {
     "Start with Windows"
+}
+
+pub fn is_system_dark_mode() -> bool {
+    unsafe {
+        let subkey = to_wide(PERSONALIZE_SUBKEY);
+        let value_name = to_wide("AppsUseLightTheme");
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return true;
+        }
+        let mut val: u32 = 0;
+        let mut data_len: u32 = size_of::<u32>() as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            null_mut(),
+            null_mut(),
+            &mut val as *mut u32 as *mut u8,
+            &mut data_len,
+        );
+        RegCloseKey(hkey);
+        if status == ERROR_SUCCESS {
+            val == 0
+        } else {
+            true
+        }
+    }
+}
+
+pub fn set_system_dark_mode(dark: bool) -> Result<(), String> {
+    unsafe {
+        let subkey = to_wide(PERSONALIZE_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if status != ERROR_SUCCESS {
+            return Err(format!("Failed to open Personalize key (code {status})"));
+        }
+
+        let light_val: u32 = if dark { 0 } else { 1 };
+        let apps_name = to_wide("AppsUseLightTheme");
+        let sys_name = to_wide("SystemUsesLightTheme");
+
+        let s1 = RegSetValueExW(
+            hkey,
+            apps_name.as_ptr(),
+            0,
+            REG_DWORD,
+            &light_val as *const u32 as *const u8,
+            size_of::<u32>() as u32,
+        );
+        let s2 = RegSetValueExW(
+            hkey,
+            sys_name.as_ptr(),
+            0,
+            REG_DWORD,
+            &light_val as *const u32 as *const u8,
+            size_of::<u32>() as u32,
+        );
+        RegCloseKey(hkey);
+
+        if s1 != ERROR_SUCCESS || s2 != ERROR_SUCCESS {
+            return Err(format!("Failed to write theme values ({s1}, {s2})"));
+        }
+
+        // Notify Explorer, taskbar, and running apps immediately on a background thread
+        // so the flyout UI never blocks waiting for slow top-level windows.
+        thread::spawn(|| {
+            let param = to_wide("ImmersiveColorSet");
+            let mut _result: usize = 0;
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                param.as_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut _result,
+            );
+        });
+
+        Ok(())
+    }
 }
 
 pub fn is_startup_enabled() -> bool {
@@ -767,9 +854,11 @@ impl BackendContext {
         }
         let open_label = to_wide("Show / Hide Sliders");
         let pause_label = to_wide("Pause Dimming (Ctrl+Alt+D)");
+        let dark_label = to_wide("Windows Dark Mode");
         let reset_label = to_wide("Reset All to 0%");
         let theme_label = to_wide("Theme");
         let quit_label = to_wide("Quit Dimmer");
+        let is_dark = is_system_dark_mode();
 
         AppendMenuW(menu, MF_STRING, MENU_TOGGLE_FLYOUT, open_label.as_ptr());
         AppendMenuW(
@@ -777,6 +866,12 @@ impl BackendContext {
             MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
             MENU_TOGGLE_PAUSE,
             pause_label.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if is_dark { MF_CHECKED } else { MF_UNCHECKED },
+            MENU_TOGGLE_DARK_MODE,
+            dark_label.as_ptr(),
         );
         AppendMenuW(menu, MF_STRING, MENU_RESET_ALL, reset_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -945,6 +1040,15 @@ unsafe extern "system" fn controller_wnd_proc(
                     }
                     ctx.apply_dimness(hwnd);
                     ctx.request_ui_repaint();
+                }
+                MENU_TOGGLE_DARK_MODE => {
+                    let next_dark = !is_system_dark_mode();
+                    if set_system_dark_mode(next_dark).is_ok() {
+                        if let Ok(mut st) = ctx.state.lock() {
+                            st.system_dark_mode = next_dark;
+                        }
+                        ctx.request_ui_repaint();
+                    }
                 }
                 MENU_RESET_ALL => {
                     if let Ok(mut st) = ctx.state.lock() {

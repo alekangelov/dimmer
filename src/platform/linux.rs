@@ -18,6 +18,27 @@ pub fn startup_label() -> &'static str {
     "Start at Login"
 }
 
+pub fn is_system_dark_mode() -> bool {
+    Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("prefer-dark"))
+        .unwrap_or(true)
+}
+
+pub fn set_system_dark_mode(dark: bool) -> Result<(), String> {
+    let scheme = if dark { "prefer-dark" } else { "default" };
+    let status = Command::new("gsettings")
+        .args(["set", "org.gnome.desktop.interface", "color-scheme", scheme])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Failed to switch desktop color-scheme via gsettings".to_string())
+    }
+}
+
 fn autostart_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
