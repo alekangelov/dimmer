@@ -65,7 +65,7 @@ Switch themes anytime via **right-click tray icon → `Theme ▸`** or press **`
 | **macOS** | Per-display CoreGraphics gamma scaling (`CGSetDisplayTransferByTable`) with automatic restore on pause/quit | `~/Library/LaunchAgents/com.dimmer.app.plist` |
 | **Linux (X11)** | Per-output `xrandr --output <name> --brightness <val>` scaling with automatic restore on pause/quit | `~/.config/autostart/dimmer.desktop` |
 
-> **No brightness slider for a monitor?** It isn't answering DDC/CI. Enable **DDC/CI** in the monitor's on-screen menu, and note that some docks, KVMs and USB-C hubs don't pass DDC through. The dim overlay keeps working either way.
+> **Brightness slider does nothing?** The monitor isn't accepting DDC/CI. Enable **DDC/CI** in the monitor's on-screen menu (on Samsungs, also turn off Eye Saver Mode / Dynamic Contrast and HDR picture modes, which lock brightness), and note that some docks, KVMs and USB-C hubs don't pass DDC through. Monitors that accept writes but rarely answer reads (common on Samsung) are still controlled; their slider starts at 100%. The dim overlay keeps working either way.
 
 ---
 

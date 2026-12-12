@@ -38,7 +38,15 @@ use crate::state::SharedState;
 const VCP_LUMINANCE: u8 = 0x10;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DDC_RETRIES: usize = 3;
-const DDC_RETRY_DELAY: Duration = Duration::from_millis(40);
+const DDC_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Reads are far flakier than writes on many monitors (some Samsungs answer ~1 read in 10),
+/// so retry them more patiently. This only ever runs on the worker thread.
+const DDC_READ_RETRIES: usize = 10;
+const DDC_READ_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// MCCS asks hosts to wait >= 50 ms between commands; slow firmware drops commands sent faster.
+const DDC_WRITE_GAP: Duration = Duration::from_millis(60);
+/// Assumed VCP maximum (and starting value) for monitors that accept writes but never answer reads.
+const DDC_ASSUMED_MAX: u32 = 100;
 
 #[derive(Default)]
 struct Queue {
@@ -171,7 +179,11 @@ fn worker(shared: Arc<Shared>, state: SharedState, egui_ctx: Arc<Mutex<Option<eg
             // Drop old handles before re-acquiring fresh ones.
             devices.clear();
             let mut readings: HashMap<String, u8> = HashMap::new();
-            for (id, (dev, value)) in detect_devices() {
+            let previous = state
+                .lock()
+                .map(|st| st.hw_brightness.clone())
+                .unwrap_or_default();
+            for (id, (dev, value)) in detect_devices(&previous) {
                 readings.insert(id.clone(), value);
                 devices.insert(id, dev);
             }
@@ -250,7 +262,9 @@ fn write_brightness(dev: &Device, percent: u8) {
             let raw = ((percent.min(100) as f32 / 100.0) * *max as f32).round() as u32;
             for pm in handles {
                 for attempt in 0..DDC_RETRIES {
-                    if unsafe { SetVCPFeature(pm.hPhysicalMonitor, VCP_LUMINANCE, raw) } != 0 {
+                    let ok = unsafe { SetVCPFeature(pm.hPhysicalMonitor, VCP_LUMINANCE, raw) } != 0;
+                    thread::sleep(DDC_WRITE_GAP);
+                    if ok {
                         break;
                     }
                     if attempt + 1 < DDC_RETRIES {
@@ -265,7 +279,7 @@ fn write_brightness(dev: &Device, percent: u8) {
 
 /// Returns `(current, maximum)` for VCP 0x10, retrying because DDC/CI is flaky on many monitors.
 fn ddc_read(h: windows_sys::Win32::Foundation::HANDLE) -> Option<(u32, u32)> {
-    for attempt in 0..DDC_RETRIES {
+    for attempt in 0..DDC_READ_RETRIES {
         let mut cur = 0u32;
         let mut max = 0u32;
         let ok = unsafe {
@@ -274,8 +288,8 @@ fn ddc_read(h: windows_sys::Win32::Foundation::HANDLE) -> Option<(u32, u32)> {
         if ok != 0 && max > 0 {
             return Some((cur, max));
         }
-        if attempt + 1 < DDC_RETRIES {
-            thread::sleep(DDC_RETRY_DELAY);
+        if attempt + 1 < DDC_READ_RETRIES {
+            thread::sleep(DDC_READ_RETRY_DELAY);
         }
     }
     None
@@ -367,7 +381,10 @@ fn internal_panel_ids() -> HashSet<String> {
 }
 
 /// Every display whose brightness can be controlled, with its current value (0..=100).
-fn detect_devices() -> HashMap<String, (Device, u8)> {
+///
+/// A monitor that hands out DDC/CI handles but never answers a read is still kept as write-only
+/// (writes often work when reads don't); its value comes from `previous` or defaults to 100.
+fn detect_devices(previous: &HashMap<String, u8>) -> HashMap<String, (Device, u8)> {
     let internal = internal_panel_ids();
     let mut devices = HashMap::new();
     let mut wmi_value: Option<Option<u8>> = None;
@@ -412,10 +429,21 @@ fn detect_devices() -> HashMap<String, (Device, u8)> {
                     ),
                 );
             }
-            None => unsafe {
-                // No DDC/CI (disabled in the monitor OSD, unsupported, or a virtual display).
-                DestroyPhysicalMonitors(handles.len() as u32, handles.as_ptr());
-            },
+            None => {
+                let percent = previous.get(&id).copied().unwrap_or(100);
+                devices.insert(
+                    id,
+                    (
+                        Device {
+                            backend: Backend::Ddc {
+                                handles,
+                                max: DDC_ASSUMED_MAX,
+                            },
+                        },
+                        percent,
+                    ),
+                );
+            }
         }
     }
     devices
