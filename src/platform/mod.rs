@@ -1,6 +1,8 @@
 pub const FLYOUT_WINDOW_TITLE: &str = "Dimmer Flyout";
 
 #[cfg(target_os = "windows")]
+mod win_brightness;
+#[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::*;

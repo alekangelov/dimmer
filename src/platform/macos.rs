@@ -161,6 +161,11 @@ pub fn resize_flyout_in_place(_logical_width: f32, _logical_height: f32) {}
 
 pub fn set_flyout_border_color(_r: u8, _g: u8, _b: u8) {}
 
+/// Hardware brightness control is not implemented on this platform yet.
+pub fn set_hw_brightness(_monitor_id: &str, _percent: u8) {}
+
+pub fn refresh_hw_brightness() {}
+
 pub fn notify_backend_sync() {
     if let Some(tx) = CMD_TX.get().and_then(|m| m.lock().ok()).and_then(|g| g.clone()) {
         let _ = tx.send(BackendCmd::Sync);

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::win_brightness;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, HWND, LPARAM,
     LRESULT, POINT, RECT, TRUE, WPARAM,
@@ -499,6 +500,16 @@ pub fn toggle_flyout(egui_ctx: &Arc<Mutex<Option<egui::Context>>>) {
     } else {
         request_show_flyout(egui_ctx);
     }
+}
+
+/// Queue a hardware (DDC/CI or laptop backlight) brightness change, in percent.
+pub fn set_hw_brightness(monitor_id: &str, percent: u8) {
+    win_brightness::queue_set(monitor_id, percent);
+}
+
+/// Re-read hardware brightness from all monitors (e.g. after the user used the monitor's OSD).
+pub fn refresh_hw_brightness() {
+    win_brightness::request_reread();
 }
 
 pub fn notify_backend_sync() {
@@ -999,6 +1010,7 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_DISPLAYCHANGE => {
             let hinst = GetModuleHandleW(null());
             ctx.ensure_overlays(hinst);
+            win_brightness::request_refresh();
             ctx.apply_dimness(hwnd);
             ctx.request_ui_repaint();
             0
@@ -1089,6 +1101,7 @@ pub fn spawn_backend_thread(
     state: SharedState,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) -> thread::JoinHandle<()> {
+    win_brightness::start(state.clone(), egui_ctx.clone());
     thread::spawn(move || unsafe {
         let hinst = GetModuleHandleW(null());
         let black_brush = CreateSolidBrush(0x0000_0000);
@@ -1181,5 +1194,6 @@ pub fn spawn_backend_thread(
 
         BACKEND_HWND.store(0, Ordering::SeqCst);
         CTX_PTR.with(|c| c.set(null_mut()));
+        win_brightness::shutdown();
     })
 }

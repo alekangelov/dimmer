@@ -33,6 +33,7 @@ Switch themes anytime via **right-click tray icon → `Theme ▸`** or press **`
 ## Features
 
 - **Per-monitor dimness sliders** in a compact, cursor-anchored flyout with native Windows 11 rounded corners.
+- **Real hardware brightness control** *(Windows)* — a ☀ brightness slider appears above the ☾ dim slider for every monitor that supports it: external displays via **DDC/CI** (VCP `0x10`), built-in laptop panels via **WMI**. Use it to turn the backlight down first, then add the overlay to go darker than the panel allows.
 - **Click-through overlays** (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) — never steals focus or blocks clicks.
 - **Hard 90% safety cap** so you can never accidentally black out your screens.
 - **Instant Pause / Resume (`Ctrl+Alt+D`)** global hotkey without losing your per-monitor slider values.
@@ -60,9 +61,11 @@ Switch themes anytime via **right-click tray icon → `Theme ▸`** or press **`
 
 | OS | Dimming Engine | Startup Persistence |
 | :--- | :--- | :--- |
-| **Windows** | Click-through topmost layered overlays (`WS_EX_LAYERED \| WS_EX_TRANSPARENT`), native system tray icon, DWM rounded corners, cursor-anchored flyout, global `Ctrl+Alt+D` hotkey, `WM_DISPLAYCHANGE` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| **Windows** | Hardware brightness via DDC/CI (`dxva2`) / WMI for laptop panels, plus click-through topmost layered overlays (`WS_EX_LAYERED \| WS_EX_TRANSPARENT`), native system tray icon, DWM rounded corners, cursor-anchored flyout, global `Ctrl+Alt+D` hotkey, `WM_DISPLAYCHANGE` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
 | **macOS** | Per-display CoreGraphics gamma scaling (`CGSetDisplayTransferByTable`) with automatic restore on pause/quit | `~/Library/LaunchAgents/com.dimmer.app.plist` |
 | **Linux (X11)** | Per-output `xrandr --output <name> --brightness <val>` scaling with automatic restore on pause/quit | `~/.config/autostart/dimmer.desktop` |
+
+> **No brightness slider for a monitor?** It isn't answering DDC/CI. Enable **DDC/CI** in the monitor's on-screen menu, and note that some docks, KVMs and USB-C hubs don't pass DDC through. The dim overlay keeps working either way.
 
 ---
 

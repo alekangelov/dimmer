@@ -33,7 +33,7 @@ fn main() -> eframe::Result<()> {
     let _backend_handle =
         platform::spawn_backend_thread(shared_state.clone(), egui_ctx_slot.clone());
 
-    let (init_w, init_h) = initial_theme.flyout_size(1);
+    let (init_w, init_h) = initial_theme.flyout_size(1, 0);
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

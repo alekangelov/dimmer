@@ -38,14 +38,28 @@ impl Theme {
         }
     }
 
-    /// Logical (width, height) for the flyout window for a given monitor count.
-    pub fn flyout_size(self, monitor_count: usize) -> (f32, f32) {
+    /// Logical (width, height) for the flyout window, given the monitor count and how many of
+    /// those monitors show an extra hardware-brightness slider.
+    pub fn flyout_size(self, monitor_count: usize, brightness_rows: usize) -> (f32, f32) {
         let count = monitor_count.max(1) as f32;
+        let bright = brightness_rows.min(monitor_count) as f32;
         match self {
-            Theme::ControlCenter => (348.0, (216.0 + count * 74.0).clamp(290.0, 560.0)),
-            Theme::Win11Fluent => (364.0, (224.0 + count * 76.0).clamp(300.0, 580.0)),
-            Theme::GnomeAdwaita => (356.0, (222.0 + count * 72.0).clamp(294.0, 570.0)),
-            Theme::HyprlandMocha => (372.0, (192.0 + count * 66.0).clamp(258.0, 530.0)),
+            Theme::ControlCenter => (
+                348.0,
+                (216.0 + count * 74.0 + bright * 52.0).clamp(290.0, 640.0),
+            ),
+            Theme::Win11Fluent => (
+                364.0,
+                (224.0 + count * 76.0 + bright * 32.0).clamp(300.0, 640.0),
+            ),
+            Theme::GnomeAdwaita => (
+                356.0,
+                (222.0 + count * 72.0 + bright * 32.0).clamp(294.0, 640.0),
+            ),
+            Theme::HyprlandMocha => (
+                372.0,
+                (192.0 + count * 66.0 + bright * 30.0).clamp(258.0, 600.0),
+            ),
         }
     }
 }
@@ -68,6 +82,9 @@ pub struct AppState {
     pub monitors: Vec<MonitorInfo>,
     /// Dimness per monitor id, in `0.0..=MAX_DIMNESS`
     pub dimness: HashMap<String, f32>,
+    /// Hardware (backlight) brightness per monitor id, in percent `0..=100`.
+    /// Only monitors whose brightness can be controlled (DDC/CI, laptop panel) have an entry.
+    pub hw_brightness: HashMap<String, u8>,
     /// When true, dragging any slider moves all monitors together
     pub link_monitors: bool,
     /// When true, all overlays are temporarily hidden without losing slider values
@@ -96,6 +113,7 @@ impl AppState {
         Self {
             monitors: Vec::new(),
             dimness,
+            hw_brightness: HashMap::new(),
             link_monitors,
             paused,
             start_with_windows,
@@ -123,6 +141,27 @@ impl AppState {
         } else {
             self.dimness.insert(monitor_id.to_string(), clamped);
         }
+    }
+
+    /// Sets hardware brightness (honouring Link Monitors) and returns the ids whose value changed,
+    /// so the caller only sends real changes to the (slow) hardware.
+    pub fn set_hw_brightness(&mut self, monitor_id: &str, percent: u8) -> Vec<String> {
+        let percent = percent.min(100);
+        let targets: Vec<String> = if self.link_monitors {
+            self.hw_brightness.keys().cloned().collect()
+        } else {
+            vec![monitor_id.to_string()]
+        };
+        let mut changed = Vec::new();
+        for id in targets {
+            if let Some(v) = self.hw_brightness.get_mut(&id) {
+                if *v != percent {
+                    *v = percent;
+                    changed.push(id);
+                }
+            }
+        }
+        changed
     }
 
     pub fn set_all_dimness(&mut self, value: f32) {

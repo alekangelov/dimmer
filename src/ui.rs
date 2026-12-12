@@ -15,6 +15,8 @@ pub struct DimmerApp {
     start_minimized: bool,
     hwnd_registered: bool,
     last_theme: Theme,
+    /// (monitor count, brightness rows) the flyout was last sized for
+    last_layout: (usize, usize),
     startup_error: Option<String>,
 }
 
@@ -36,6 +38,7 @@ impl DimmerApp {
             start_minimized,
             hwnd_registered: false,
             last_theme: initial_theme,
+            last_layout: (0, 0),
             startup_error: None,
         }
     }
@@ -92,6 +95,8 @@ struct UiActions {
     changed: bool,
     theme_changed: Option<Theme>,
     set_dim: Option<(String, f32)>,
+    /// Hardware brightness request: (monitor id, percent 0..=100)
+    set_brightness: Option<(String, u8)>,
     toggle_pause: bool,
     toggle_link: bool,
     toggle_system_dark: bool,
@@ -112,8 +117,14 @@ impl eframe::App for DimmerApp {
             theme,
             hotkey_ok,
             should_exit,
+            bright_values,
         ) = {
             let st = self.state.lock().unwrap();
+            let bright: Vec<Option<u8>> = st
+                .monitors
+                .iter()
+                .map(|m| st.hw_brightness.get(&m.id).copied())
+                .collect();
             (
                 st.monitors.clone(),
                 st.paused,
@@ -123,10 +134,12 @@ impl eframe::App for DimmerApp {
                 st.theme,
                 st.hotkey_registered,
                 st.should_exit,
+                bright,
             )
         };
 
-        let (target_w, target_h) = theme.flyout_size(monitors.len());
+        let bright_rows = bright_values.iter().filter(|b| b.is_some()).count();
+        let (target_w, target_h) = theme.flyout_size(monitors.len(), bright_rows);
 
         if !self.hwnd_registered {
             self.hwnd_registered = platform::register_flyout_window();
@@ -145,12 +158,18 @@ impl eframe::App for DimmerApp {
             if let Ok(mut st) = self.state.lock() {
                 st.system_dark_mode = platform::is_system_dark_mode();
             }
+            // Pick up changes made with the monitor's own OSD buttons.
+            platform::refresh_hw_brightness();
             platform::position_and_focus_flyout(target_w, target_h);
         }
 
-        if theme != self.last_theme {
-            self.last_theme = theme;
-            apply_theme_visuals(ctx, theme);
+        let layout = (monitors.len(), bright_rows);
+        if theme != self.last_theme || layout != self.last_layout {
+            if theme != self.last_theme {
+                self.last_theme = theme;
+                apply_theme_visuals(ctx, theme);
+            }
+            self.last_layout = layout;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
                 target_w, target_h,
             )));
@@ -185,6 +204,7 @@ impl eframe::App for DimmerApp {
                 ctx,
                 &monitors,
                 &dim_values,
+                &bright_values,
                 paused,
                 link_monitors,
                 start_with_windows,
@@ -197,6 +217,7 @@ impl eframe::App for DimmerApp {
                 ctx,
                 &monitors,
                 &dim_values,
+                &bright_values,
                 paused,
                 link_monitors,
                 start_with_windows,
@@ -209,6 +230,7 @@ impl eframe::App for DimmerApp {
                 ctx,
                 &monitors,
                 &dim_values,
+                &bright_values,
                 paused,
                 link_monitors,
                 start_with_windows,
@@ -221,6 +243,7 @@ impl eframe::App for DimmerApp {
                 ctx,
                 &monitors,
                 &dim_values,
+                &bright_values,
                 paused,
                 link_monitors,
                 start_with_windows,
@@ -238,7 +261,7 @@ impl eframe::App for DimmerApp {
             }
             self.last_theme = new_theme;
             apply_theme_visuals(ctx, new_theme);
-            let (nw, nh) = new_theme.flyout_size(monitors.len());
+            let (nw, nh) = new_theme.flyout_size(monitors.len(), bright_rows);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(nw, nh)));
             platform::resize_flyout_in_place(nw, nh);
         }
@@ -250,6 +273,17 @@ impl eframe::App for DimmerApp {
                     st.paused = false;
                 }
                 actions.changed = true;
+            }
+        }
+
+        if let Some((id, val)) = actions.set_brightness {
+            let changed = self
+                .state
+                .lock()
+                .map(|mut st| st.set_hw_brightness(&id, val))
+                .unwrap_or_default();
+            for id in changed {
+                platform::set_hw_brightness(&id, val);
             }
         }
 
@@ -373,15 +407,151 @@ fn paint_pill_switch(
     resp
 }
 
+fn paint_sun(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    painter.circle_filled(center, radius * 0.48, color);
+    let stroke = Stroke::new((radius * 0.2).max(1.2), color);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(a.cos(), a.sin());
+        painter.line_segment(
+            [center + dir * (radius * 0.72), center + dir * radius],
+            stroke,
+        );
+    }
+}
+
+/// Maps a pointer x position to `0..=1` inside `[left, right]` while clicked / dragged.
+fn pointer_frac(resp: &Response, left: f32, right: f32) -> Option<f32> {
+    if resp.clicked() || resp.dragged() {
+        let pos = resp.interact_pointer_pos()?;
+        Some(((pos.x - left) / (right - left).max(1.0)).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// One labelled slider line: `[lead] [slider ...........] [value]`.
+/// Returns the new slider fraction when the user clicked / dragged it.
+fn slider_row(
+    ui: &mut Ui,
+    lead: impl FnOnce(&mut Ui),
+    value: RichText,
+    value_w: f32,
+    slider: impl FnOnce(&mut Ui, f32) -> Option<f32>,
+) -> Option<f32> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        lead(ui);
+        let w = (ui.available_width() - value_w - ui.spacing().item_spacing.x).max(40.0);
+        out = slider(ui, w);
+        ui.allocate_ui_with_layout(
+            Vec2::new(value_w, 22.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.label(value);
+            },
+        );
+    });
+    out
+}
+
+/// Leading sun (brightness) or crescent (dim) icon for a `slider_row`.
+fn icon_lead(sun: bool, color: Color32, cutout: Color32) -> impl FnOnce(&mut Ui) {
+    move |ui: &mut Ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 22.0), Sense::hover());
+        if sun {
+            paint_sun(ui.painter(), r.center(), 7.0, color);
+        } else {
+            paint_crescent(ui.painter(), r.center(), 6.0, color, cutout);
+        }
+    }
+}
+
+fn pct_text(percent: f32) -> String {
+    format!("{:.0}%", percent.round())
+}
+
 // ============================================================================
 // 1. Control Center (Default)
 // ============================================================================
+
+/// Chunky 42px Control Center drag pill with an embedded sun / crescent icon and `%` readout.
+fn cc_pill(
+    ui: &mut Ui,
+    frac: f32,
+    value: &str,
+    inactive: bool,
+    sun: bool,
+    bg: Color32,
+    hover: Option<&str>,
+) -> Option<f32> {
+    let desired = Vec2::new(ui.available_width(), 42.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let resp = match hover {
+        Some(h) => resp.on_hover_text(h),
+        None => resp,
+    };
+    let frac = frac.clamp(0.0, 1.0);
+    let picked = pointer_frac(&resp, rect.left(), rect.right());
+
+    let track_bg = Color32::from_rgb(50, 50, 54);
+    let fill_col = if inactive {
+        Color32::from_rgb(86, 86, 94)
+    } else {
+        Color32::from_rgb(245, 245, 247)
+    };
+    let rounding = CornerRadius::same(13);
+
+    let p = ui.painter();
+    p.rect_filled(rect, rounding, track_bg);
+
+    let fill_w = rect.width() * frac;
+    if fill_w > 1.0 {
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        let clipped = p.with_clip_rect(fill_rect);
+        clipped.rect_filled(rect, rounding, fill_col);
+    }
+
+    let outline = if resp.dragged() || resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+    } else {
+        Color32::from_rgb(66, 66, 72)
+    };
+    p.rect_stroke(rect, rounding, Stroke::new(1.0_f32, outline), StrokeKind::Inside);
+
+    let icon_dark = frac > 0.12 && !inactive;
+    let icon_col = if icon_dark {
+        bg
+    } else {
+        Color32::from_rgb(160, 160, 168)
+    };
+    let icon_center = Pos2::new(rect.left() + 20.0, rect.center().y);
+    if sun {
+        paint_sun(p, icon_center, 8.0, icon_col);
+    } else {
+        let icon_cut = if icon_dark { fill_col } else { track_bg };
+        paint_crescent(p, icon_center, 6.5, icon_col, icon_cut);
+    }
+
+    let pct_dark = frac > 0.80 && !inactive;
+    let pct_col = if pct_dark { bg } else { Color32::WHITE };
+    p.text(
+        Pos2::new(rect.right() - 14.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        value,
+        FontId::new(14.0, FontFamily::Monospace),
+        pct_col,
+    );
+
+    picked
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_control_center(
     ctx: &egui::Context,
     monitors: &[MonitorInfo],
     dim_values: &[f32],
+    bright_values: &[Option<u8>],
     paused: bool,
     linked: bool,
     startup: bool,
@@ -438,9 +608,11 @@ fn render_control_center(
             ui.add_space(10.0);
 
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(380.0)
                 .show(ui, |ui| {
-                    for (m, &dim) in monitors.iter().zip(dim_values.iter()) {
+                    for ((m, &dim), &bright) in
+                        monitors.iter().zip(dim_values.iter()).zip(bright_values.iter())
+                    {
                         ui.horizontal(|ui| {
                             let label = if m.is_primary {
                                 format!("{} · Primary", m.name)
@@ -458,73 +630,25 @@ fn render_control_center(
                         });
                         ui.add_space(4.0);
 
-                        let desired = Vec2::new(ui.available_width(), 42.0);
-                        let (rect, resp) =
-                            ui.allocate_exact_size(desired, Sense::click_and_drag());
-                        let frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
-
-                        if resp.clicked() || resp.dragged() {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let f = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                                actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
+                        if let Some(b) = bright {
+                            let frac = b as f32 / 100.0;
+                            let hover = Some("Monitor brightness (hardware)");
+                            if let Some(f) =
+                                cc_pill(ui, frac, &pct_text(b as f32), false, true, bg, hover)
+                            {
+                                actions.set_brightness =
+                                    Some((m.id.clone(), (f * 100.0).round() as u8));
                             }
+                            ui.add_space(6.0);
                         }
 
-                        let track_bg = Color32::from_rgb(50, 50, 54);
-                        let fill_col = if paused {
-                            Color32::from_rgb(86, 86, 94)
-                        } else {
-                            Color32::from_rgb(245, 245, 247)
-                        };
-                        let rounding = CornerRadius::same(13);
-
-                        let p = ui.painter();
-                        p.rect_filled(rect, rounding, track_bg);
-
-                        let fill_w = rect.width() * frac;
-                        if fill_w > 1.0 {
-                            let fill_rect =
-                                Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-                            let clipped = p.with_clip_rect(fill_rect);
-                            clipped.rect_filled(rect, rounding, fill_col);
+                        let frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
+                        let hover = bright.map(|_| "Extra dimming overlay");
+                        if let Some(f) =
+                            cc_pill(ui, frac, &pct_text(dim * 100.0), paused, false, bg, hover)
+                        {
+                            actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
                         }
-
-                        let outline = if resp.dragged() || resp.hovered() {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 70)
-                        } else {
-                            Color32::from_rgb(66, 66, 72)
-                        };
-                        p.rect_stroke(
-                            rect,
-                            rounding,
-                            Stroke::new(1.0_f32, outline),
-                            StrokeKind::Inside,
-                        );
-
-                        let icon_dark = frac > 0.12 && !paused;
-                        let icon_col = if icon_dark {
-                            bg
-                        } else {
-                            Color32::from_rgb(160, 160, 168)
-                        };
-                        let icon_cut = if icon_dark { fill_col } else { track_bg };
-                        paint_crescent(
-                            p,
-                            Pos2::new(rect.left() + 20.0, rect.center().y),
-                            6.5,
-                            icon_col,
-                            icon_cut,
-                        );
-
-                        let pct_dark = frac > 0.80 && !paused;
-                        let pct_col = if pct_dark { bg } else { Color32::WHITE };
-                        p.text(
-                            Pos2::new(rect.right() - 14.0, rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            format!("{:.0}%", (dim * 100.0).round()),
-                            FontId::new(14.0, FontFamily::Monospace),
-                            pct_col,
-                        );
 
                         ui.add_space(10.0);
                     }
@@ -679,11 +803,77 @@ fn render_control_center(
 // 2. Windows 11 Fluent / Nocturnal Mica
 // ============================================================================
 
+/// Windows 11 style slider: 4px track, end tick, and haloed thumb.
+fn fluent_slider(
+    ui: &mut Ui,
+    width: f32,
+    frac: f32,
+    inactive: bool,
+    accent: Color32,
+) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click_and_drag());
+    let frac = frac.clamp(0.0, 1.0);
+    let picked = pointer_frac(&resp, rect.left() + 10.0, rect.right() - 10.0);
+
+    let p = ui.painter();
+    let track_y = rect.center().y;
+    let track_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, track_y - 2.0),
+        Pos2::new(rect.right() - 10.0, track_y + 2.0),
+    );
+    p.rect_filled(track_rect, CornerRadius::same(2), Color32::from_rgb(69, 69, 69));
+
+    let fill_x = track_rect.left() + track_rect.width() * frac;
+    let fill_rect = Rect::from_min_max(track_rect.min, Pos2::new(fill_x, track_rect.max.y));
+    p.rect_filled(
+        fill_rect,
+        CornerRadius::same(2),
+        if inactive {
+            Color32::from_rgb(105, 105, 105)
+        } else {
+            accent
+        },
+    );
+
+    p.rect_filled(
+        Rect::from_center_size(Pos2::new(track_rect.right(), track_y), Vec2::new(2.0, 8.0)),
+        CornerRadius::same(1),
+        Color32::from_rgb(110, 110, 110),
+    );
+
+    let thumb_center = Pos2::new(fill_x, track_y);
+    p.circle_filled(thumb_center, 10.0, Color32::from_rgb(69, 69, 69));
+    p.circle_stroke(
+        thumb_center,
+        10.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(102, 102, 102)),
+    );
+    let inner_r = if resp.dragged() {
+        4.0
+    } else if resp.hovered() {
+        6.0
+    } else {
+        5.0
+    };
+    p.circle_filled(
+        thumb_center,
+        inner_r,
+        if inactive {
+            Color32::from_rgb(130, 130, 130)
+        } else {
+            accent
+        },
+    );
+
+    picked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_fluent(
     ctx: &egui::Context,
     monitors: &[MonitorInfo],
     dim_values: &[f32],
+    bright_values: &[Option<u8>],
     paused: bool,
     linked: bool,
     startup: bool,
@@ -728,9 +918,11 @@ fn render_fluent(
             ui.add_space(10.0);
 
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(360.0)
                 .show(ui, |ui| {
-                    for (m, &dim) in monitors.iter().zip(dim_values.iter()) {
+                    for ((m, &dim), &bright) in
+                        monitors.iter().zip(dim_values.iter()).zip(bright_values.iter())
+                    {
                         Frame::new()
                             .fill(card)
                             .stroke(Stroke::new(1.0_f32, border))
@@ -759,91 +951,57 @@ fn render_fluent(
                                             .size(11.0)
                                             .color(muted),
                                     );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.0}%", (dim * 100.0).round()))
-                                                .size(13.5)
-                                                .strong()
-                                                .color(if paused { muted } else { text }),
+                                    if bright.is_none() {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(pct_text(dim * 100.0))
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(if paused { muted } else { text }),
+                                                );
+                                            },
                                         );
-                                    });
+                                    }
                                 });
 
                                 ui.add_space(6.0);
 
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 22.0),
-                                    Sense::click_and_drag(),
-                                );
-                                let frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
-                                if resp.clicked() || resp.dragged() {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let f = ((pos.x - (rect.left() + 10.0))
-                                            / (rect.width() - 20.0).max(1.0))
-                                        .clamp(0.0, 1.0);
+                                let dim_frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
+                                if let Some(b) = bright {
+                                    let pct = |v: f32, dimmed: bool| {
+                                        RichText::new(pct_text(v))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(if dimmed { muted } else { text })
+                                    };
+                                    if let Some(f) = slider_row(
+                                        ui,
+                                        icon_lead(true, text, card),
+                                        pct(b as f32, false),
+                                        38.0,
+                                        |ui, w| fluent_slider(ui, w, b as f32 / 100.0, false, accent),
+                                    ) {
+                                        actions.set_brightness =
+                                            Some((m.id.clone(), (f * 100.0).round() as u8));
+                                    }
+                                    if let Some(f) = slider_row(
+                                        ui,
+                                        icon_lead(false, text, card),
+                                        pct(dim * 100.0, paused),
+                                        38.0,
+                                        |ui, w| fluent_slider(ui, w, dim_frac, paused, accent),
+                                    ) {
+                                        actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
+                                    }
+                                } else {
+                                    let w = ui.available_width();
+                                    if let Some(f) = fluent_slider(ui, w, dim_frac, paused, accent)
+                                    {
                                         actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
                                     }
                                 }
-
-                                let p = ui.painter();
-                                let track_y = rect.center().y;
-                                let track_rect = Rect::from_min_max(
-                                    Pos2::new(rect.left() + 10.0, track_y - 2.0),
-                                    Pos2::new(rect.right() - 10.0, track_y + 2.0),
-                                );
-                                p.rect_filled(
-                                    track_rect,
-                                    CornerRadius::same(2),
-                                    Color32::from_rgb(69, 69, 69),
-                                );
-
-                                let fill_x = track_rect.left() + track_rect.width() * frac;
-                                let fill_rect = Rect::from_min_max(
-                                    track_rect.min,
-                                    Pos2::new(fill_x, track_rect.max.y),
-                                );
-                                p.rect_filled(
-                                    fill_rect,
-                                    CornerRadius::same(2),
-                                    if paused {
-                                        Color32::from_rgb(105, 105, 105)
-                                    } else {
-                                        accent
-                                    },
-                                );
-
-                                p.rect_filled(
-                                    Rect::from_center_size(
-                                        Pos2::new(track_rect.right(), track_y),
-                                        Vec2::new(2.0, 8.0),
-                                    ),
-                                    CornerRadius::same(1),
-                                    Color32::from_rgb(110, 110, 110),
-                                );
-
-                                let thumb_center = Pos2::new(fill_x, track_y);
-                                p.circle_filled(thumb_center, 10.0, Color32::from_rgb(69, 69, 69));
-                                p.circle_stroke(
-                                    thumb_center,
-                                    10.0,
-                                    Stroke::new(1.0_f32, Color32::from_rgb(102, 102, 102)),
-                                );
-                                let inner_r = if resp.dragged() {
-                                    4.0
-                                } else if resp.hovered() {
-                                    6.0
-                                } else {
-                                    5.0
-                                };
-                                p.circle_filled(
-                                    thumb_center,
-                                    inner_r,
-                                    if paused {
-                                        Color32::from_rgb(130, 130, 130)
-                                    } else {
-                                        accent
-                                    },
-                                );
                             });
                         ui.add_space(8.0);
                     }
@@ -996,11 +1154,52 @@ fn render_fluent(
 // 4. GNOME 47 / Libadwaita (Adw-Dark)
 // ============================================================================
 
+/// Adwaita 6px trough + 20px flat white thumb + soft blue focus halo.
+fn adw_slider(
+    ui: &mut Ui,
+    width: f32,
+    frac: f32,
+    inactive: bool,
+    accent: Color32,
+) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click_and_drag());
+    let frac = frac.clamp(0.0, 1.0);
+    let picked = pointer_frac(&resp, rect.left() + 10.0, rect.right() - 10.0);
+
+    let p = ui.painter();
+    let cy = rect.center().y;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, cy - 3.0),
+        Pos2::new(rect.right() - 10.0, cy + 3.0),
+    );
+    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(69, 69, 69));
+
+    let fx = track.left() + track.width() * frac;
+    p.rect_filled(
+        Rect::from_min_max(track.min, Pos2::new(fx, track.max.y)),
+        CornerRadius::same(3),
+        if inactive {
+            Color32::from_rgb(100, 100, 100)
+        } else {
+            accent
+        },
+    );
+
+    let tc = Pos2::new(fx, cy);
+    if resp.hovered() || resp.dragged() {
+        p.circle_filled(tc, 14.0, Color32::from_rgba_unmultiplied(53, 132, 228, 70));
+    }
+    p.circle_filled(tc, 9.5, Color32::WHITE);
+
+    picked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_gnome_adwaita(
     ctx: &egui::Context,
     monitors: &[MonitorInfo],
     dim_values: &[f32],
+    bright_values: &[Option<u8>],
     paused: bool,
     linked: bool,
     startup: bool,
@@ -1050,9 +1249,13 @@ fn render_gnome_adwaita(
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(260.0)
+                        .max_height(330.0)
                         .show(ui, |ui| {
-                            for (idx, (m, &dim)) in monitors.iter().zip(dim_values.iter()).enumerate()
+                            for (idx, ((m, &dim), &bright)) in monitors
+                                .iter()
+                                .zip(dim_values.iter())
+                                .zip(bright_values.iter())
+                                .enumerate()
                             {
                                 if idx > 0 {
                                     ui.add_space(4.0);
@@ -1076,66 +1279,62 @@ fn render_gnome_adwaita(
                                             .size(10.5)
                                             .color(muted),
                                     );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.0}%", (dim * 100.0).round()))
-                                                .family(FontFamily::Monospace)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(if paused { muted } else { Color32::WHITE }),
+                                    if bright.is_none() {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(pct_text(dim * 100.0))
+                                                        .family(FontFamily::Monospace)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(if paused {
+                                                            muted
+                                                        } else {
+                                                            Color32::WHITE
+                                                        }),
+                                                );
+                                            },
                                         );
-                                    });
+                                    }
                                 });
 
                                 ui.add_space(6.0);
 
-                                // Adwaita 6px trough + 20px flat white thumb + soft blue halo
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 22.0),
-                                    Sense::click_and_drag(),
-                                );
-                                let frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
-                                if resp.clicked() || resp.dragged() {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let f = ((pos.x - (rect.left() + 10.0))
-                                            / (rect.width() - 20.0).max(1.0))
-                                        .clamp(0.0, 1.0);
+                                let dim_frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
+                                if let Some(b) = bright {
+                                    let pct = |v: f32, dimmed: bool| {
+                                        RichText::new(pct_text(v))
+                                            .family(FontFamily::Monospace)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if dimmed { muted } else { Color32::WHITE })
+                                    };
+                                    if let Some(f) = slider_row(
+                                        ui,
+                                        icon_lead(true, Color32::WHITE, card),
+                                        pct(b as f32, false),
+                                        40.0,
+                                        |ui, w| adw_slider(ui, w, b as f32 / 100.0, false, adw_blue),
+                                    ) {
+                                        actions.set_brightness =
+                                            Some((m.id.clone(), (f * 100.0).round() as u8));
+                                    }
+                                    if let Some(f) = slider_row(
+                                        ui,
+                                        icon_lead(false, Color32::WHITE, card),
+                                        pct(dim * 100.0, paused),
+                                        40.0,
+                                        |ui, w| adw_slider(ui, w, dim_frac, paused, adw_blue),
+                                    ) {
+                                        actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
+                                    }
+                                } else {
+                                    let w = ui.available_width();
+                                    if let Some(f) = adw_slider(ui, w, dim_frac, paused, adw_blue) {
                                         actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
                                     }
                                 }
-
-                                let p = ui.painter();
-                                let cy = rect.center().y;
-                                let track = Rect::from_min_max(
-                                    Pos2::new(rect.left() + 10.0, cy - 3.0),
-                                    Pos2::new(rect.right() - 10.0, cy + 3.0),
-                                );
-                                p.rect_filled(
-                                    track,
-                                    CornerRadius::same(3),
-                                    Color32::from_rgb(69, 69, 69),
-                                );
-
-                                let fx = track.left() + track.width() * frac;
-                                p.rect_filled(
-                                    Rect::from_min_max(track.min, Pos2::new(fx, track.max.y)),
-                                    CornerRadius::same(3),
-                                    if paused {
-                                        Color32::from_rgb(100, 100, 100)
-                                    } else {
-                                        adw_blue
-                                    },
-                                );
-
-                                let tc = Pos2::new(fx, cy);
-                                if resp.hovered() || resp.dragged() {
-                                    p.circle_filled(
-                                        tc,
-                                        14.0,
-                                        Color32::from_rgba_unmultiplied(53, 132, 228, 70),
-                                    );
-                                }
-                                p.circle_filled(tc, 9.5, Color32::WHITE);
                             }
                         });
                 });
@@ -1284,11 +1483,47 @@ fn render_gnome_adwaita(
 // 5. Hyprland / Catppuccin Mocha
 // ============================================================================
 
+/// Segmented Waybar-style bar; each block lights up progressively as `frac` passes it.
+fn hypr_blocks(
+    ui: &mut Ui,
+    width: f32,
+    frac: f32,
+    segs: usize,
+    inactive: bool,
+    empty: Color32,
+    color_for: impl Fn(usize) -> Color32,
+) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+    let picked = pointer_frac(&resp, rect.left(), rect.right());
+
+    let p = ui.painter();
+    let gap = 3.0;
+    let seg_w = (rect.width() - gap * (segs - 1) as f32) / segs as f32;
+    let lit = frac.clamp(0.0, 1.0) * segs as f32;
+
+    for i in 0..segs {
+        let x0 = rect.left() + i as f32 * (seg_w + gap);
+        let seg_r = Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(seg_w, rect.height()));
+        let fill = (lit - i as f32).clamp(0.0, 1.0);
+        let col = if inactive || fill <= 0.01 {
+            empty
+        } else {
+            let c = color_for(i);
+            let a = ((0.30 + 0.70 * fill) * 255.0).round() as u8;
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+        };
+        p.rect_filled(seg_r, CornerRadius::same(3), col);
+    }
+
+    picked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_hyprland_mocha(
     ctx: &egui::Context,
     monitors: &[MonitorInfo],
     dim_values: &[f32],
+    bright_values: &[Option<u8>],
     paused: bool,
     linked: bool,
     startup: bool,
@@ -1367,9 +1602,14 @@ fn render_hyprland_mocha(
 
             // Monitor Modules with 18-block Sapphire -> Mauve -> Red bar
             egui::ScrollArea::vertical()
-                .max_height(280.0)
+                .max_height(340.0)
                 .show(ui, |ui| {
-                    for (idx, (m, &dim)) in monitors.iter().zip(dim_values.iter()).enumerate() {
+                    for (idx, ((m, &dim), &bright)) in monitors
+                        .iter()
+                        .zip(dim_values.iter())
+                        .zip(bright_values.iter())
+                        .enumerate()
+                    {
                         Frame::new()
                             .fill(mantle)
                             .corner_radius(CornerRadius::same(8))
@@ -1394,59 +1634,90 @@ fn render_hyprland_mocha(
                                             .size(11.0)
                                             .color(text),
                                     );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.0}%", (dim * 100.0).round()))
-                                                .family(FontFamily::Monospace)
-                                                .size(11.5)
-                                                .strong()
-                                                .color(if paused { subtext } else { blue }),
+                                    if bright.is_none() {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(pct_text(dim * 100.0))
+                                                        .family(FontFamily::Monospace)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if paused { subtext } else { blue }),
+                                                );
+                                            },
                                         );
-                                    });
+                                    }
                                 });
 
                                 ui.add_space(7.0);
 
-                                // 18 chamfered blocks (5% each up to 90%)
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 18.0),
-                                    Sense::click_and_drag(),
-                                );
-                                if resp.clicked() || resp.dragged() {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let f = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                // 18 chamfered blocks (5% each up to 90%): Sapphire -> Mauve -> Red
+                                let dim_frac = (dim / MAX_DIMNESS).clamp(0.0, 1.0);
+                                let dim_color = |i: usize| {
+                                    if i == 17 {
+                                        red
+                                    } else if i > 10 {
+                                        mauve
+                                    } else {
+                                        blue
+                                    }
+                                };
+
+                                if let Some(b) = bright {
+                                    // 20 blocks (5% each up to 100%): Yellow -> Peach
+                                    let yellow = Color32::from_rgb(249, 226, 175);
+                                    let peach = Color32::from_rgb(250, 179, 135);
+                                    let tag = |t: &'static str| {
+                                        move |ui: &mut Ui| {
+                                            ui.add_sized(
+                                                Vec2::new(24.0, 18.0),
+                                                egui::Label::new(
+                                                    RichText::new(t)
+                                                        .family(FontFamily::Monospace)
+                                                        .size(10.5)
+                                                        .color(subtext),
+                                                ),
+                                            );
+                                        }
+                                    };
+                                    let pct = |v: f32, c: Color32| {
+                                        RichText::new(pct_text(v))
+                                            .family(FontFamily::Monospace)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(c)
+                                    };
+                                    if let Some(f) = slider_row(
+                                        ui,
+                                        tag("bri"),
+                                        pct(b as f32, yellow),
+                                        34.0,
+                                        |ui, w| {
+                                            hypr_blocks(ui, w, b as f32 / 100.0, 20, false, surface0, |i| {
+                                                if i >= 14 { peach } else { yellow }
+                                            })
+                                        },
+                                    ) {
+                                        actions.set_brightness =
+                                            Some((m.id.clone(), (f * 100.0).round() as u8));
+                                    }
+                                    if let Some(f) = slider_row(
+                                        ui,
+                                        tag("dim"),
+                                        pct(dim * 100.0, if paused { subtext } else { blue }),
+                                        34.0,
+                                        |ui, w| hypr_blocks(ui, w, dim_frac, 18, paused, surface0, dim_color),
+                                    ) {
                                         actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
                                     }
-                                }
-
-                                let p = ui.painter();
-                                let gap = 3.0;
-                                let segs = 18;
-                                let seg_w =
-                                    (rect.width() - gap * (segs - 1) as f32) / segs as f32;
-                                let pct = dim * 100.0;
-
-                                for i in 0..segs {
-                                    let x0 = rect.left() + i as f32 * (seg_w + gap);
-                                    let seg_r = Rect::from_min_size(
-                                        Pos2::new(x0, rect.top()),
-                                        Vec2::new(seg_w, rect.height()),
-                                    );
-                                    let fill = ((pct - (i as f32 * 5.0)) / 5.0).clamp(0.0, 1.0);
-                                    let col = if paused || fill <= 0.01 {
-                                        surface0
-                                    } else {
-                                        let c = if i == 17 {
-                                            red
-                                        } else if i > 10 {
-                                            mauve
-                                        } else {
-                                            blue
-                                        };
-                                        let a = ((0.30 + 0.70 * fill) * 255.0).round() as u8;
-                                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-                                    };
-                                    p.rect_filled(seg_r, CornerRadius::same(3), col);
+                                } else {
+                                    let w = ui.available_width();
+                                    if let Some(f) =
+                                        hypr_blocks(ui, w, dim_frac, 18, paused, surface0, dim_color)
+                                    {
+                                        actions.set_dim = Some((m.id.clone(), f * MAX_DIMNESS));
+                                    }
                                 }
                             });
                         ui.add_space(8.0);
