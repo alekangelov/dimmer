@@ -27,7 +27,7 @@ use windows_sys::Win32::Devices::Display::{
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows_sys::Win32::Foundation::{BOOL, ERROR_SUCCESS, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{GetLastError, BOOL, ERROR_SUCCESS, LPARAM, RECT, TRUE};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -45,6 +45,10 @@ const DDC_READ_RETRIES: usize = 10;
 const DDC_READ_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// MCCS asks hosts to wait >= 50 ms between commands; slow firmware drops commands sent faster.
 const DDC_WRITE_GAP: Duration = Duration::from_millis(60);
+/// `ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA`: nothing on the DDC bus acknowledged us, i.e. DDC/CI
+/// is disabled in the monitor's menu or unsupported. Any other failure means the monitor is there
+/// but replied badly (flaky firmware), which is worth keeping as write-only.
+const ERR_I2C_TRANSMIT: u32 = 0xC026_2582;
 /// Assumed VCP maximum (and starting value) for monitors that accept writes but never answer reads.
 const DDC_ASSUMED_MAX: u32 = 100;
 
@@ -249,7 +253,7 @@ fn publish(
 fn read_brightness(dev: &Device) -> Option<u8> {
     match &dev.backend {
         Backend::Ddc { handles, .. } => {
-            let (cur, max) = ddc_read(handles.first()?.hPhysicalMonitor)?;
+            let (cur, max) = ddc_read(handles.first()?.hPhysicalMonitor).ok()?;
             Some(((cur.min(max) as f32 / max as f32) * 100.0).round() as u8)
         }
         Backend::Wmi => wmi_read(),
@@ -277,8 +281,10 @@ fn write_brightness(dev: &Device, percent: u8) {
     }
 }
 
-/// Returns `(current, maximum)` for VCP 0x10, retrying because DDC/CI is flaky on many monitors.
-fn ddc_read(h: windows_sys::Win32::Foundation::HANDLE) -> Option<(u32, u32)> {
+/// Reads `(current, maximum)` for VCP 0x10, retrying because DDC/CI is flaky on many monitors.
+/// On failure, returns whether the monitor ever responded on the bus at all.
+fn ddc_read(h: windows_sys::Win32::Foundation::HANDLE) -> Result<(u32, u32), bool> {
+    let mut responded = false;
     for attempt in 0..DDC_READ_RETRIES {
         let mut cur = 0u32;
         let mut max = 0u32;
@@ -286,13 +292,16 @@ fn ddc_read(h: windows_sys::Win32::Foundation::HANDLE) -> Option<(u32, u32)> {
             GetVCPFeatureAndVCPFeatureReply(h, VCP_LUMINANCE, null_mut(), &mut cur, &mut max)
         };
         if ok != 0 && max > 0 {
-            return Some((cur, max));
+            return Ok((cur, max));
+        }
+        if ok != 0 || unsafe { GetLastError() } != ERR_I2C_TRANSMIT {
+            responded = true;
         }
         if attempt + 1 < DDC_READ_RETRIES {
             thread::sleep(DDC_READ_RETRY_DELAY);
         }
     }
-    None
+    Err(responded)
 }
 
 // ----------------------------------------------------------------------------
@@ -382,8 +391,9 @@ fn internal_panel_ids() -> HashSet<String> {
 
 /// Every display whose brightness can be controlled, with its current value (0..=100).
 ///
-/// A monitor that hands out DDC/CI handles but never answers a read is still kept as write-only
+/// A monitor that responds on the DDC bus but never gives a valid read is still kept as write-only
 /// (writes often work when reads don't); its value comes from `previous` or defaults to 100.
+/// A monitor with no DDC/CI responder at all is skipped.
 fn detect_devices(previous: &HashMap<String, u8>) -> HashMap<String, (Device, u8)> {
     let internal = internal_panel_ids();
     let mut devices = HashMap::new();
@@ -417,7 +427,7 @@ fn detect_devices(previous: &HashMap<String, u8>) -> HashMap<String, (Device, u8
             arr
         };
         match ddc_read(handles[0].hPhysicalMonitor) {
-            Some((cur, max)) => {
+            Ok((cur, max)) => {
                 let percent = ((cur.min(max) as f32 / max as f32) * 100.0).round() as u8;
                 devices.insert(
                     id,
@@ -429,7 +439,8 @@ fn detect_devices(previous: &HashMap<String, u8>) -> HashMap<String, (Device, u8
                     ),
                 );
             }
-            None => {
+            // The monitor talks but its replies are garbled: writes usually still work.
+            Err(true) => {
                 let percent = previous.get(&id).copied().unwrap_or(100);
                 devices.insert(
                     id,
@@ -444,6 +455,10 @@ fn detect_devices(previous: &HashMap<String, u8>) -> HashMap<String, (Device, u8
                     ),
                 );
             }
+            // Nothing on the DDC bus (DDC/CI off in the monitor menu, or unsupported): no slider.
+            Err(false) => unsafe {
+                DestroyPhysicalMonitors(handles.len() as u32, handles.as_ptr());
+            },
         }
     }
     devices
