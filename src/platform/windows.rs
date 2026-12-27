@@ -14,7 +14,8 @@ use windows_sys::Win32::Foundation::{
     LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, CreateSolidBrush, DeleteObject, EnumDisplayDevicesW,
@@ -79,6 +80,9 @@ const PERSONALIZE_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\
 
 static BACKEND_HWND: AtomicUsize = AtomicUsize::new(0);
 static FLYOUT_HWND: AtomicUsize = AtomicUsize::new(0);
+/// Whether the user can see the flyout. `IsWindowVisible` can't tell: a dismissed flyout is only
+/// cloaked (see `conceal_flyout`).
+static FLYOUT_SHOWN: AtomicBool = AtomicBool::new(true);
 static LAST_FLYOUT_SHOW_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_SHOW_FLYOUT: AtomicBool = AtomicBool::new(false);
 
@@ -330,13 +334,36 @@ pub fn set_flyout_border_color(r: u8, g: u8, b: u8) {
     }
 }
 
-pub fn hide_flyout() {
+unsafe fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    let value: BOOL = if cloaked { TRUE } else { FALSE };
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAK as u32,
+        &value as *const BOOL as *const core::ffi::c_void,
+        size_of::<BOOL>() as u32,
+    );
+}
+
+/// Dismisses the flyout by cloaking it rather than leaving it hidden.
+///
+/// Windows never sends `WM_PAINT` to a hidden window, but eframe switches its event loop to
+/// `ControlFlow::Poll` for every repaint request and only leaves that mode once an event such as
+/// the paint arrives. A repaint requested while hidden would therefore spin a full CPU core.
+unsafe fn conceal_flyout(show_window: unsafe extern "system" fn(HWND, i32) -> BOOL) {
     let raw = FLYOUT_HWND.load(Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            ShowWindow(raw as HWND, SW_HIDE);
-        }
+    // Only act on a real transition: this is called on every frame while unfocused.
+    if raw == 0 || !FLYOUT_SHOWN.swap(false, Ordering::SeqCst) {
+        return;
     }
+    let hwnd = raw as HWND;
+    set_cloaked(hwnd, true);
+    // Hiding hands focus to the next window; then make it paintable again, still cloaked.
+    show_window(hwnd, SW_HIDE);
+    show_window(hwnd, SW_SHOWNOACTIVATE);
+}
+
+pub fn hide_flyout() {
+    unsafe { conceal_flyout(ShowWindow) }
 }
 
 pub fn is_flyout_recently_shown() -> bool {
@@ -407,6 +434,8 @@ pub fn position_and_focus_flyout(logical_width: f32, logical_height: f32) {
             height_px,
             SWP_SHOWWINDOW,
         );
+        FLYOUT_SHOWN.store(true, Ordering::SeqCst);
+        set_cloaked(hwnd, false);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -420,7 +449,7 @@ pub fn resize_flyout_in_place(logical_width: f32, logical_height: f32) {
     }
     let hwnd = raw as HWND;
     unsafe {
-        if IsWindowVisible(hwnd) == 0 {
+        if !FLYOUT_SHOWN.load(Ordering::SeqCst) {
             return;
         }
         let mut rect: RECT = zeroed();
@@ -478,7 +507,8 @@ pub fn request_show_flyout(egui_ctx: &Arc<Mutex<Option<egui::Context>>>) {
     PENDING_SHOW_FLYOUT.store(true, Ordering::SeqCst);
     LAST_FLYOUT_SHOW_MS.store(now_ms(), Ordering::SeqCst);
     unsafe {
-        ShowWindowAsync(raw as HWND, SW_SHOW);
+        // Still cloaked here; `position_and_focus_flyout` reveals it on the next frame.
+        ShowWindowAsync(raw as HWND, SW_SHOWNOACTIVATE);
     }
     if let Ok(guard) = egui_ctx.lock() {
         if let Some(ctx) = guard.as_ref() {
@@ -492,11 +522,8 @@ pub fn toggle_flyout(egui_ctx: &Arc<Mutex<Option<egui::Context>>>) {
     if raw == 0 {
         return;
     }
-    let visible = unsafe { IsWindowVisible(raw as HWND) != 0 };
-    if visible {
-        unsafe {
-            ShowWindowAsync(raw as HWND, SW_HIDE);
-        }
+    if FLYOUT_SHOWN.load(Ordering::SeqCst) {
+        unsafe { conceal_flyout(ShowWindowAsync) }
     } else {
         request_show_flyout(egui_ctx);
     }
@@ -787,7 +814,7 @@ impl BackendContext {
         }
 
         let flyout_raw = FLYOUT_HWND.load(Ordering::SeqCst);
-        if flyout_raw != 0 && IsWindowVisible(flyout_raw as HWND) != 0 {
+        if flyout_raw != 0 && FLYOUT_SHOWN.load(Ordering::SeqCst) {
             SetWindowPos(
                 flyout_raw as HWND,
                 HWND_TOPMOST,
